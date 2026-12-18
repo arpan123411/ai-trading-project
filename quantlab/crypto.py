@@ -94,3 +94,29 @@ def fetch_candles(instrument: str = "BTC_USDT", timeframe: str = "5m", n_bars: i
     df = df[df.index <= pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=step)]
     df.to_csv(path, index_label="time")
     return df.tail(n_bars)
+
+
+def list_usdt_spot() -> list[str]:
+    """Instrument names of all USDT-quoted spot pairs (e.g. 'BTC_USDT')."""
+    url = "https://api.crypto.com/exchange/v1/public/get-instruments"
+    with urllib.request.urlopen(url, timeout=20) as resp:
+        data = json.load(resp)["result"]["data"]
+    return sorted(i["symbol"] for i in data
+                  if i.get("quote_ccy") == "USDT" and i.get("inst_type") == "CCY_PAIR" and i.get("tradable", True))
+
+
+def load_universe(timeframe: str = "1D", n_bars: int = 4000, cache_dir: str = "data",
+                  symbols: list[str] | None = None, verbose: bool = True) -> dict[str, pd.DataFrame]:
+    """Fetch (and cache) OHLCV for many symbols. Failures are skipped, not fatal."""
+    out: dict[str, pd.DataFrame] = {}
+    for i, sym in enumerate(symbols or list_usdt_spot()):
+        try:
+            df = fetch_candles(sym, timeframe, n_bars=n_bars, cache_dir=cache_dir)
+            if len(df):
+                out[sym] = df
+        except Exception as exc:  # noqa: BLE001
+            if verbose:
+                print(f"  skip {sym}: {type(exc).__name__}")
+        if verbose and (i + 1) % 10 == 0:
+            print(f"  fetched {i + 1} symbols", flush=True)
+    return out

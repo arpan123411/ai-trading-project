@@ -299,3 +299,61 @@ def test_validator_fails_noise():
                             {"fast": [5, 10, 20, 30], "slow": [50, 100, 150, 200]})
     assert rep["verdict"] == "FAIL"
     assert rep["recommended_half_kelly"] == 0.0   # no validated edge -> no bet
+
+
+# --- cross-sectional momentum -------------------------------------------------------
+def _panel(n_days=700, n_coins=30, drift_sd=0.0, seed=50):
+    """Coins with persistent individual drifts (momentum exists iff drift_sd > 0)."""
+    rng = np.random.default_rng(seed)
+    drifts = rng.normal(0, drift_sd, n_coins)
+    r = drifts + rng.normal(0, 0.03, (n_days, n_coins))
+    idx = pd.date_range("2021-01-01", periods=n_days, freq="D")
+    close = pd.DataFrame(100 * np.cumprod(1 + r, axis=0), index=idx, columns=[f"C{i}" for i in range(n_coins)])
+    return close
+
+
+def test_momentum_weights_structure_and_neutrality():
+    from quantlab.crosssection import momentum_weights
+    close = _panel()
+    w = momentum_weights(close, lookback=28, quantile=0.2, long_short=True, rebalance_every=7)
+    live = w.iloc[60:]
+    assert np.allclose(live.sum(axis=1), 0.0, atol=1e-12)            # dollar neutral
+    assert np.allclose(live.abs().sum(axis=1), 1.0, atol=1e-12)      # gross 1
+    lo = momentum_weights(close, 28, 0.2, long_short=False)
+    assert np.allclose(lo.iloc[60:].sum(axis=1), 1.0) and (lo >= 0).all().all()
+    assert (w.iloc[:25] == 0).all().all()                            # no signal before the lookback exists
+    # weights only change on rebalance bars
+    changes = w.diff().abs().sum(axis=1).to_numpy()
+    assert (changes[np.arange(len(w)) % 7 != 0] == 0).all()
+
+
+def test_momentum_is_causal():
+    from quantlab.crosssection import backtest_weights, momentum_weights
+    close = _panel(500)
+    full = momentum_weights(close, 28, 0.2)
+    trunc = momentum_weights(close.iloc[:300], 28, 0.2)
+    pd.testing.assert_frame_equal(full.iloc[:300], trunc)
+    # P&L through bar 299 must be identical whether or not later data exists
+    pd.testing.assert_series_equal(backtest_weights(close, full).iloc[:300],
+                                   backtest_weights(close.iloc[:300], trunc), check_exact=False)
+
+
+def test_momentum_earns_when_planted_and_not_when_absent():
+    from quantlab.crosssection import backtest_weights, momentum_weights
+    planted = _panel(drift_sd=0.004)                                  # persistent winners/losers
+    none = _panel(drift_sd=0.0, seed=51)
+    s_plant = sharpe_ratio(backtest_weights(planted, momentum_weights(planted, 28), 0), periods=365)
+    s_none = sharpe_ratio(backtest_weights(none, momentum_weights(none, 28), 0), periods=365)
+    assert s_plant > 1.5 and abs(s_none) < 1.5
+
+
+def test_point_in_time_universe_ranks_by_liquidity_and_needs_history():
+    from quantlab.crosssection import point_in_time_universe
+    idx = pd.date_range("2022-01-01", periods=200, freq="D")
+    close = pd.DataFrame(100.0, index=idx, columns=list("ABCD"))
+    close.loc[idx[:120], "D"] = np.nan                                # D lists on day 120
+    dv = pd.DataFrame({"A": 4.0, "B": 3.0, "C": 2.0, "D": 9.0}, index=idx)  # D is most liquid but new
+    u = point_in_time_universe(close, dv, top_n=2, window=10, min_history=30)
+    assert u.iloc[100].tolist() == [True, True, False, False]         # D absent: no data yet
+    assert not u.loc[idx[125], "D"]                                   # D still lacks min_history
+    assert u.loc[idx[199], "D"] and u.loc[idx[199], "A"] and not u.loc[idx[199], "B"]

@@ -40,6 +40,12 @@ python scripts/calibrate.py 40    # measure the validator's own error rates
   **risk control, not as an edge**. Primary variant (30-day half-life, no leverage) cut volatility 57% -> 47% and max drawdown
   -77% -> -68%, but Sharpe was 0.51 vs 0.54 for buy-and-hold. Paired Sharpe difference -0.03, 95% CI [-0.19, +0.13]: not
   distinguishable from zero for any of 4 variants, on daily or 5-minute data. Leverage (cap 2) made it worse.
+- **Cross-sectional momentum** (`python scripts/run_xsmom.py`; 102 Crypto.com USDT spot coins, daily, 2020-12 to 2026-12,
+  point-in-time top-30 liquidity universe, weekly rebalance, 8 pre-committed variants, 10 bps): **FAIL.** The pre-committed
+  primary (28-day lookback, long/short) had Sharpe -0.16. Long/short Sharpe falls monotonically with lookback
+  (0.22, 0.01, -0.16, -0.37), i.e. no momentum premium. Long-only variants are just the crypto market (beta 0.99, alpha p = 0.30)
+  and none beats the equal-weight universe (paired differences all inside their CIs). Best variant: first-half Sharpe 0.84,
+  second-half -0.06. Results are upper bounds: delisted coins are missing (survivorship) and short-leg funding is not modelled.
 - Volatility *clustering* is real and very strong (Ljung-Box on r^2, p ~ 0) but it predicts risk, not direction, so it does not
   by itself create a directional edge. It is better suited to position sizing (volatility targeting) than to gating signals.
 
