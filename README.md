@@ -53,6 +53,11 @@ python scripts/calibrate.py 40    # measure the validator's own error rates
   The verdict is PASS only if cash yields ~0%; at 2% or 4% it FAILS. Funding is read as a per-hour rate (an upper bound).
   Hidden risks Sharpe does not show: worst 1-day rally BTC +21%, ETH +23%, SOL +49% (a 3x short liquidates near +30%),
   plus exchange/counterparty risk.
+- **Risk 1% per trade for a 1.5R target** (`python scripts/run_rr.py`; BTC, SMA-crossover and Donchian entries, stops 1x/2x ATR, 10 bps/side):
+  break-even needs a win rate above 1/(1+1.5) = 40% *before* costs; costs in R are `2*cost / stop%`, so tight stops are fatal.
+  **5-minute: unviable.** Stops are 0.14-0.38% of price, so costs eat 0.6-2.0R per trade; net E[R] -0.65 to -2.06, account -94% in the
+  sample. **Daily: inconclusive.** Costs are only 0.03-0.06R; best variant (SMA 2xATR) E[R] +0.155 net on 44 trades,
+  t = 0.9, p = 0.18, Bonferroni p = 0.72 (4 trials). Both halves positive and it beat 99% of random-entry runs, but 44 trades is too few to tell.
 - Volatility *clustering* is real and very strong (Ljung-Box on r^2, p ~ 0) but it predicts risk, not direction, so it does not
   by itself create a directional edge. It is better suited to position sizing (volatility targeting) than to gating signals.
 

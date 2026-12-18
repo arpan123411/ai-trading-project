@@ -436,3 +436,84 @@ def test_carry_flat_periods_earn_cash():
     sig = pd.Series(0.0, index=px.index)
     r = carry_returns(px, px, daily_funding(rate), sig, cost_bps=10, cash_yield=0.0365)
     assert np.allclose(r.iloc[1:], 0.0365 / 365)           # never held: earns only cash, pays no cost
+
+
+# --- risk/reward brackets -------------------------------------------------------------
+def _bars(rows):
+    idx = pd.date_range("2024-01-01", periods=len(rows), freq="D")
+    return pd.DataFrame(rows, columns=["open", "high", "low", "close"], index=idx)
+
+
+def test_breakeven_win_rate_and_sizing():
+    from quantlab.rr import breakeven_win_rate, position_size
+    assert breakeven_win_rate(1.5) == pytest.approx(0.4)
+    assert breakeven_win_rate(2.0) == pytest.approx(1 / 3)
+    assert breakeven_win_rate(1.5, cost_r=0.25) == pytest.approx(0.5)
+    s = position_size(equity=10_000, entry=100, stop=98, risk_frac=0.01)
+    assert s["units"] == pytest.approx(50) and s["risk_at_stop"] == pytest.approx(0.01)
+    assert s["leverage"] == pytest.approx(0.5)
+    capped = position_size(10_000, 100, 99.9, 0.01, max_leverage=2)       # 0.1 stop would need 10x
+    assert capped["leverage"] == pytest.approx(2) and capped["risk_at_stop"] < 0.01
+
+
+def test_bracket_outcomes_target_stop_same_bar_time_and_fill_timing():
+    from quantlab.rr import simulate_brackets
+    sig = lambda n, i, d: pd.Series([d if k == i else 0 for k in range(n)],
+                                    index=pd.date_range("2024-01-01", periods=n, freq="D"))
+    dist = lambda n: pd.Series(2.0, index=pd.date_range("2024-01-01", periods=n, freq="D"))
+    # long, entry 100 (next open), stop 98, target 103 (1.5 x 2)
+    up = _bars([(99, 99, 99, 99), (100, 101, 99.5, 100.5), (100.5, 103.5, 100, 103), (103, 104, 102, 103)])
+    t = simulate_brackets(up, sig(4, 0, 1), dist(4), rr=1.5, cost_bps=0)
+    assert len(t) == 1 and t.iloc[0]["reason"] == "target" and t.iloc[0]["R"] == pytest.approx(1.5)
+    assert t.iloc[0]["entry"] == 100                                      # filled at the NEXT bar's open
+    down = _bars([(99, 99, 99, 99), (100, 100.5, 97.5, 98), (98, 99, 97, 98)])
+    t = simulate_brackets(down, sig(3, 0, 1), dist(3), rr=1.5, cost_bps=0)
+    assert t.iloc[0]["reason"] == "stop" and t.iloc[0]["R"] == pytest.approx(-1.0)
+    both = _bars([(99, 99, 99, 99), (100, 104, 97, 100), (100, 100, 100, 100)])   # one bar hits both
+    t = simulate_brackets(both, sig(3, 0, 1), dist(3), rr=1.5, cost_bps=0)
+    assert t.iloc[0]["reason"] == "stop"                                  # conservative
+    flat = _bars([(99, 99, 99, 99), (100, 100.5, 99.5, 100.4), (100.4, 100.6, 99.9, 100.8), (100.8, 101, 100.5, 101)])
+    t = simulate_brackets(flat, sig(4, 0, 1), dist(4), rr=1.5, max_hold=2, cost_bps=0)
+    assert t.iloc[0]["reason"] == "time" and t.iloc[0]["R"] == pytest.approx((100.8 - 100) / 2)
+    short = _bars([(99, 99, 99, 99), (100, 100.5, 96.5, 97), (97, 98, 96, 97)])  # short: target 97
+    t = simulate_brackets(short, sig(3, 0, -1), dist(3), rr=1.5, cost_bps=0)
+    assert t.iloc[0]["reason"] == "target" and t.iloc[0]["R"] == pytest.approx(1.5)
+
+
+def test_costs_are_charged_in_r_units_and_tight_stops_hurt_more():
+    from quantlab.rr import simulate_brackets
+    n = 4
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    bars = _bars([(99, 99, 99, 99), (100, 104, 99.5, 103), (103, 104, 102, 103), (103, 104, 102, 103)])
+    sig = pd.Series([1, 0, 0, 0], index=idx)
+    wide = simulate_brackets(bars, sig, pd.Series(2.0, index=idx), 1.5, cost_bps=10)
+    tight = simulate_brackets(bars, sig, pd.Series(0.5, index=idx), 1.5, cost_bps=10)
+    assert wide.iloc[0]["R_gross"] - wide.iloc[0]["R"] == pytest.approx(2 * 10 / 1e4 * 100 / 2.0)
+    assert (tight.iloc[0]["R_gross"] - tight.iloc[0]["R"]) == pytest.approx(4 * (wide.iloc[0]["R_gross"] - wide.iloc[0]["R"]))
+
+
+def test_random_entries_have_no_gross_edge_and_negative_net_expectancy():
+    from quantlab.rr import atr, r_stats, simulate_brackets
+    p = random_walk_prices(6000, seed=80)
+    df = pd.DataFrame({"open": p.shift(1).fillna(p.iloc[0]), "high": p * 1.004, "low": p * 0.996, "close": p})
+    a = atr(df["high"], df["low"], df["close"], 14)
+    means_g, means_n = [], []
+    for seed in range(30):
+        d = pd.Series(np.random.default_rng(seed).choice([-1.0, 1.0], len(df)), index=df.index)
+        t = simulate_brackets(df, d, 2 * a, rr=1.5, max_hold=50, cost_bps=10)
+        s = r_stats(t)
+        means_g.append(s["expectancy_gross_R"]); means_n.append(s["expectancy_R"])
+    assert abs(np.mean(means_g)) < 0.06                      # random direction: ~0 before costs
+    assert np.mean(means_n) < np.mean(means_g)               # costs only subtract
+    assert r_stats(t)["breakeven_win_rate_net"] > 0.4
+
+
+def test_equity_and_account_simulation():
+    from quantlab.rr import equity_curve, simulate_account
+    eq = equity_curve([1.5, -1.0], 0.01)
+    assert eq[0] == pytest.approx(1.015) and eq[1] == pytest.approx(1.015 * 0.99)
+    R = np.array([1.5] * 45 + [-1.0] * 55)                    # 45% wins at 1.5R: positive edge
+    sim = simulate_account(R, 0.01, n_sims=2000)
+    assert sim["final_median"] > 0 and sim["prob_loss"] < 0.5
+    bad = simulate_account(np.array([1.5] * 30 + [-1.0] * 70), 0.01, n_sims=2000)
+    assert bad["final_median"] < 0
