@@ -1,6 +1,7 @@
 """One-call strategy validation that combines every check, with an honest verdict."""
 from __future__ import annotations
 
+from functools import partial
 from typing import Callable
 
 import numpy as np
@@ -17,7 +18,7 @@ from .walk_forward import all_param_returns, out_of_sample_validation, walk_forw
 
 def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: float = 2.0,
                       train: int = 750, test: int = 125, seed: int | None = 0,
-                      trial_count: str = "raw") -> dict:
+                      trial_count: str = "raw", periods: int = 252) -> dict:
     """Search ``param_grid``, then try hard to disprove the best result.
 
     The headline in-sample Sharpe is what a naive backtest would show. Every
@@ -30,11 +31,14 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
     "effective" shrinks the count for correlated configs (more power, but ~8%
     false positives, above the nominal 5%).
     """
+    # ``periods`` = bars per year, used ONLY to annualise Sharpe/Sortino
+    # (daily 252; 5-minute crypto 288*365 = 105120). Wrong value = wrong ratios.
+    sharpe = partial(sharpe_ratio, periods=periods)
     if trial_count not in ("raw", "effective"):
         raise ValueError("trial_count must be 'raw' or 'effective'")
     prices = pd.Series(prices, dtype=float)
     combos, rets = all_param_returns(prices, strategy, param_grid, cost_bps)
-    sharpes = np.array([sharpe_ratio(r) for r in rets])
+    sharpes = np.array([sharpe(r) for r in rets])
     best = int(np.argmax(sharpes))
     best_ret = rets[best]
     traded = best_ret[best_ret != 0]
@@ -50,9 +54,9 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
     bonf_p = float(bonferroni(pvals[live])["adjusted"][np.flatnonzero(live).tolist().index(best)]) \
         if live[best] else 1.0
 
-    ci = bootstrap_ci(best_ret, block_size=10, n_boot=1000, seed=seed)
-    oos = out_of_sample_validation(prices, strategy, param_grid, cost_bps=cost_bps)
-    wf = walk_forward_optimize(prices, strategy, param_grid, train, test, cost_bps=cost_bps)
+    ci = bootstrap_ci(best_ret, stat=sharpe, block_size=10, n_boot=1000, seed=seed)
+    oos = out_of_sample_validation(prices, strategy, param_grid, metric=sharpe, cost_bps=cost_bps)
+    wf = walk_forward_optimize(prices, strategy, param_grid, train, test, metric=sharpe, cost_bps=cost_bps)
     mc = monte_carlo_equity(best_ret, mode="shuffle", seed=seed)
     kelly = kelly_from_returns(traded if len(traded) > 10 else best_ret, fraction=0.5)
 
@@ -60,25 +64,26 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
         "deflated_sharpe_ratio > 0.95": dsr["significant_95"],
         "bootstrap 95% CI lower bound > 0": ci["low"] > 0,
         "out-of-sample Sharpe > 0": oos["out_of_sample"] > 0,
-        "walk-forward Sharpe > 0": wf.oos_sharpe > 0,
+        "walk-forward Sharpe > 0": sharpe(wf.oos_returns) > 0,
     }
     verdict = "PASS" if all(checks.values()) else "FAIL"
     return {
         "best_params": combos[best],
         "n_configs_tried": len(combos),
-        "naive_in_sample": {"sharpe": float(sharpes[best]), "sortino": sortino_ratio(best_ret),
+        "naive_in_sample": {"sharpe": float(sharpes[best]), "sortino": sortino_ratio(best_ret, periods=periods),
                             "max_drawdown": max_drawdown(best_ret)},
         "t_test_p": best_p,
         "bonferroni_p": bonf_p,
         "deflated_sharpe": dsr,
         "bootstrap_sharpe_ci": ci,
         "out_of_sample": oos,
-        "walk_forward": {"oos_sharpe": wf.oos_sharpe, "mean_in_sample_sharpe": wf.mean_in_sample_sharpe,
+        "walk_forward": {"oos_sharpe": sharpe(wf.oos_returns), "mean_in_sample_sharpe": wf.mean_in_sample_sharpe,
                          "n_windows": len(wf.windows)},
         "monte_carlo": mc,
         "n_effective_trials": n_eff,
         "half_kelly_in_sample": kelly["applied"],
         "checks": checks,
+        "periods_per_year": periods,
         "verdict": verdict,
         # No validated edge -> no bet. Kelly on an in-sample winner is optimistic.
         "recommended_half_kelly": kelly["applied"] if verdict == "PASS" else 0.0,
