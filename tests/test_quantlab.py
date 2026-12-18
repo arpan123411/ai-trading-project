@@ -357,3 +357,82 @@ def test_point_in_time_universe_ranks_by_liquidity_and_needs_history():
     assert u.iloc[100].tolist() == [True, True, False, False]         # D absent: no data yet
     assert not u.loc[idx[125], "D"]                                   # D still lacks min_history
     assert u.loc[idx[199], "D"] and u.loc[idx[199], "A"] and not u.loc[idx[199], "B"]
+
+
+# --- funding carry ------------------------------------------------------------------
+def _carry_inputs(n=120, hourly_rate=1e-5, seed=60):
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2022-01-01", periods=n, freq="D", tz="UTC")
+    px = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.03, n)), index=idx)
+    hours = pd.date_range(idx[0], periods=n * 24, freq="h")
+    rate = pd.Series(hourly_rate, index=hours)
+    return px, rate
+
+
+def test_daily_funding_sums_24_hours_and_ffills_gaps():
+    from quantlab.carry import daily_funding
+    px, rate = _carry_inputs(10, 1e-5)
+    d = daily_funding(rate)
+    assert np.allclose(d.iloc[:9], 24e-5)
+    gappy = rate.drop(rate.index[30:34])                        # 4 missing hours on day 2
+    assert np.allclose(daily_funding(gappy).iloc[:9], 24e-5)    # forward-filled, no loss
+
+
+def test_perfect_hedge_earns_funding_only_and_negative_funding_costs():
+    from quantlab.carry import carry_returns, daily_funding
+    px, rate = _carry_inputs(120, 1e-5)
+    r = carry_returns(px, px, daily_funding(rate), cost_bps=0)  # perp == spot: price legs cancel
+    assert r.iloc[0] == 0.0                                    # lagged: flat on day 0
+    assert np.allclose(r.iloc[1:], 24e-5) and r.iloc[1:].std() < 1e-12
+    neg = carry_returns(px, px, daily_funding(-rate), cost_bps=0)
+    assert (neg.iloc[1:] < 0).all()                             # shorts pay when funding < 0
+
+
+def test_carry_costs_only_on_switches_and_signal_is_causal():
+    from quantlab.carry import carry_returns, daily_funding, funding_signal
+    px, rate = _carry_inputs(200, 1e-5)
+    f = daily_funding(rate)
+    always = carry_returns(px, px, f, cost_bps=10)
+    total_cost = (carry_returns(px, px, f, cost_bps=0) - always).sum()
+    assert total_cost == pytest.approx(2 * 10 / 1e4)            # one entry only, never exited
+    sig_full = funding_signal(f, 7, 0.05)
+    sig_trunc = funding_signal(f.iloc[:100], 7, 0.05)
+    pd.testing.assert_series_equal(sig_full.iloc[:100], sig_trunc)
+
+
+def test_funding_signal_switches_with_regime_and_filter_avoids_negative_funding():
+    from quantlab.carry import carry_returns, daily_funding, funding_signal
+    px, _ = _carry_inputs(240, 1e-5)
+    hours = pd.date_range(px.index[0], periods=240 * 24, freq="h")
+    rate = pd.Series(np.where(np.arange(len(hours)) < 120 * 24, 2e-5, -2e-5), index=hours)  # +, then -
+    f = daily_funding(rate)
+    sig = funding_signal(f, 7, 0.0)
+    assert sig.iloc[50] == 1.0 and sig.iloc[200] == 0.0
+    always = carry_returns(px, px, f, cost_bps=0).sum()
+    filt = carry_returns(px, px, f, signal=sig, cost_bps=0).sum()
+    assert filt > always                                        # skipping the negative regime helps
+
+
+def test_validator_rf_hurdle_blocks_strategies_that_lose_to_cash():
+    rng = np.random.default_rng(70)
+    idx = pd.date_range("2021-01-01", periods=1500, freq="D")
+    steady = pd.Series(0.00012 + rng.normal(0, 0.0003, 1500), index=idx)   # ~4.5%/yr, tiny vol
+    junk = pd.Series(rng.normal(0, 0.0003, 1500), index=idx)
+    combos = [{"k": 0}, {"k": 1}]
+    kw = dict(train=365, test=90, periods=365)
+    assert validate_returns_(combos, [steady, junk], rf_annual=0.0, **kw)["verdict"] == "PASS"
+    out = validate_returns_(combos, [steady, junk], rf_annual=0.08, **kw)   # cash pays more than steady earns
+    assert out["verdict"] == "FAIL" and out["recommended_half_kelly"] == 0.0
+
+
+def validate_returns_(*a, **k):
+    from quantlab.validate import validate_returns
+    return validate_returns(*a, **k)
+
+
+def test_carry_flat_periods_earn_cash():
+    from quantlab.carry import carry_returns, daily_funding
+    px, rate = _carry_inputs(60, 1e-5)
+    sig = pd.Series(0.0, index=px.index)
+    r = carry_returns(px, px, daily_funding(rate), sig, cost_bps=10, cash_yield=0.0365)
+    assert np.allclose(r.iloc[1:], 0.0365 / 365)           # never held: earns only cash, pays no cost

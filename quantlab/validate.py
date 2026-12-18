@@ -32,7 +32,8 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
 
 def validate_returns(combos: list[dict], rets: list[pd.Series], market_returns=None,
                      train: int = 750, test: int = 125, seed: int | None = 0,
-                     trial_count: str = "raw", periods: int = 252) -> dict:
+                     trial_count: str = "raw", periods: int = 252, rf_annual: float = 0.0,
+                     max_recommended_leverage: float = 1.0) -> dict:
     """Validate the best of many candidate strategies given each one's return series.
 
     The headline in-sample Sharpe is what a naive backtest would show. Every
@@ -46,7 +47,14 @@ def validate_returns(combos: list[dict], rets: list[pd.Series], market_returns=N
     false positives, above the nominal 5%).
     ``periods`` = bars per year, used ONLY to annualise Sharpe/Sortino
     (daily 252; 5-minute crypto 288*365 = 105120). Wrong value = wrong ratios.
+
+    ``rf_annual``: the cash alternative. Every check is run on EXCESS returns (r - rf/periods), so
+    a strategy that earns less than cash cannot pass. If your strategy sits in cash while flat,
+    include that interest in the returns you pass in (flat periods then have zero excess).
+    ``max_recommended_leverage`` caps the Kelly recommendation: Kelly ignores gap/liquidation risk.
     """
+    if rf_annual:
+        rets = [r - rf_annual / periods for r in rets]
     sharpe = partial(sharpe_ratio, periods=periods)
     if trial_count not in ("raw", "effective"):
         raise ValueError("trial_count must be 'raw' or 'effective'")
@@ -106,14 +114,15 @@ def validate_returns(combos: list[dict], rets: list[pd.Series], market_returns=N
         "periods_per_year": periods,
         "verdict": verdict,
         # No validated edge -> no bet. Kelly on an in-sample winner is optimistic.
-        "recommended_half_kelly": kelly["applied"] if verdict == "PASS" else 0.0,
+        "recommended_half_kelly": min(kelly["applied"], max_recommended_leverage) if verdict == "PASS" else 0.0,
+        "rf_annual": rf_annual,
     }
 
 
 def format_report(rep: dict) -> str:
     n = rep["naive_in_sample"]
     lines = [
-        f"configs tried            : {rep['n_configs_tried']}",
+        f"configs tried            : {rep['n_configs_tried']}" + (f"   (hurdle: cash {rep['rf_annual']:.1%}/yr)" if rep.get("rf_annual") else ""),
         f"best params              : {rep['best_params']}",
         f"naive in-sample Sharpe   : {n['sharpe']:.2f}   (Sortino {n['sortino']:.2f}, maxDD {n['max_drawdown']:.1%})",
         f"t-test p / Bonferroni p  : {rep['t_test_p']:.4f} / {rep['bonferroni_p']:.4f}",

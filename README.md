@@ -46,6 +46,13 @@ python scripts/calibrate.py 40    # measure the validator's own error rates
   (0.22, 0.01, -0.16, -0.37), i.e. no momentum premium. Long-only variants are just the crypto market (beta 0.99, alpha p = 0.30)
   and none beats the equal-weight universe (paired differences all inside their CIs). Best variant: first-half Sharpe 0.84,
   second-half -0.06. Results are upper bounds: delisted coins are missing (survivorship) and short-leg funding is not modelled.
+- **Funding-rate carry** (`python scripts/run_carry.py`; long spot + short perp, BTC/ETH/SOL, 2021-08 to 2026-12, 6 variants):
+  the only idea so far with a **statistically real** edge, but **not worth trading**. BTC always-on earns +19.6% cumulative
+  from funding (price/basis -0.3%), i.e. **2.7%/yr on capital** (3x-margined perp leg), concentrated in 2024 (+10.5%) and fading
+  (2025 +3.4%, 2026 +1.9%); 2021-23 were slightly negative. Against a 4% cash alternative every variant has *negative* excess return.
+  The verdict is PASS only if cash yields ~0%; at 2% or 4% it FAILS. Funding is read as a per-hour rate (an upper bound).
+  Hidden risks Sharpe does not show: worst 1-day rally BTC +21%, ETH +23%, SOL +49% (a 3x short liquidates near +30%),
+  plus exchange/counterparty risk.
 - Volatility *clustering* is real and very strong (Ljung-Box on r^2, p ~ 0) but it predicts risk, not direction, so it does not
   by itself create a directional edge. It is better suited to position sizing (volatility targeting) than to gating signals.
 
@@ -61,4 +68,5 @@ python scripts/calibrate.py 40    # measure the validator's own error rates
 - Stat-arb: Engle-Granger critical values assume one pre-chosen pair. Scanning many pairs is multiple testing:
   correct for it. Edge is also fragile to costs (demo E: Sharpe 1.0 at 0 bps, 0.5 at 20 bps).
 - Kelly on in-sample returns is optimistic; the validator recommends 0x unless the strategy passes.
+- Set `rf_annual` in `validate_returns` when judging low-volatility strategies: against a zero hurdle a strategy earning less than cash can still show a high Sharpe.
 - Passing validation is evidence, not proof, and not a prediction of future profit.

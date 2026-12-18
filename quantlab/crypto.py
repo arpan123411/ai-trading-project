@@ -120,3 +120,47 @@ def load_universe(timeframe: str = "1D", n_bars: int = 4000, cache_dir: str = "d
         if verbose and (i + 1) % 10 == 0:
             print(f"  fetched {i + 1} symbols", flush=True)
     return out
+
+
+_VAL_URL = "https://api.crypto.com/exchange/v1/public/get-valuations"
+
+
+def fetch_funding(instrument: str = "BTCUSD-PERP", cache_dir: str = "data", pause: float = 0.05,
+                  max_pages: int = 400) -> pd.Series:
+    """Hourly funding-rate history for a perpetual (fraction of notional per hour; > 0 means
+    longs pay shorts). Pages backwards 300 points at a time; cached as CSV, incremental."""
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, f"{instrument}_funding.csv")
+    cached = pd.read_csv(path, index_col="time", parse_dates=True)["rate"] if os.path.exists(path) else None
+    floor_ms = int(cached.index[-1].timestamp() * 1000) if cached is not None else 0
+
+    rows: list[tuple[int, float]] = []
+    end_ms = int(time.time() * 1000)
+    for _ in range(max_pages):
+        if end_ms <= floor_ms:
+            break
+        url = f"{_VAL_URL}?{urllib.parse.urlencode({'instrument_name': instrument, 'valuation_type': 'funding_hist', 'count': 300, 'end_ts': end_ms})}"
+        data = None
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(url, timeout=25) as resp:
+                    data = json.load(resp)["result"]["data"]
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        if not data:
+            break
+        rows += [(int(d["t"]), float(d["v"])) for d in data]
+        oldest = min(int(d["t"]) for d in data)
+        if oldest >= end_ms:
+            break
+        end_ms = oldest - 1
+        time.sleep(pause)
+
+    new = pd.Series({pd.Timestamp(t, unit="ms", tz="UTC"): v for t, v in rows}, name="rate", dtype=float)
+    s = pd.concat([x for x in (cached, new) if x is not None and len(x)])
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    s.to_frame("rate").to_csv(path, index_label="time")
+    return s
