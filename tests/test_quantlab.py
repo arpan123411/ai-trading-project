@@ -232,6 +232,31 @@ def test_stats_helpers_match_known_values():
     assert norm_ppf(0.975) == pytest.approx(1.95996, abs=1e-4)
 
 
+def test_alpha_beta_separates_exposure_from_skill():
+    from quantlab.metrics import alpha_beta
+    rng = np.random.default_rng(30)
+    asset = rng.normal(0, 0.01, 5000)
+    pure_short = -asset                                  # no skill, just short
+    ab = alpha_beta(pure_short, asset)
+    assert ab["beta"] == pytest.approx(-1.0, abs=1e-6) and abs(ab["alpha_sharpe"]) < 1e-6
+    skilled = 0.5 * asset + rng.normal(0.0008, 0.002, 5000)
+    ab2 = alpha_beta(skilled, asset)
+    assert ab2["beta"] == pytest.approx(0.5, abs=0.05) and ab2["alpha_sharpe"] > 3
+
+
+def test_regime_filtered_trend_is_causal_and_gates():
+    from quantlab.strategies import regime_filtered_trend
+    p = random_walk_prices(1500, seed=31)
+    full = regime_filtered_trend(p, 10, 50, gate=1, window=20)
+    trunc = regime_filtered_trend(p.iloc[:900], 10, 50, gate=1, window=20)
+    pd.testing.assert_series_equal(full.iloc[:900], trunc)
+    hi = regime_filtered_trend(p, 10, 50, gate=1, window=20)
+    lo = regime_filtered_trend(p, 10, 50, gate=2, window=20)
+    assert ((hi != 0) & (lo != 0)).sum() == 0            # regimes are mutually exclusive
+    base = regime_filtered_trend(p, 10, 50, gate=0)
+    assert (hi != 0).sum() < (base != 0).sum()
+
+
 # --- end to end --------------------------------------------------------------------------
 def test_validator_fails_noise():
     rep = validate_strategy(random_walk_prices(2500, seed=15), sma_crossover,

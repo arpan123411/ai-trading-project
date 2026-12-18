@@ -42,11 +42,31 @@ def _get(params: dict, retries: int = 4) -> dict:
     raise RuntimeError("unreachable")
 
 
+def _page(instrument: str, timeframe: str, end_ms: int, floor_ms: int, max_bars: int,
+          pause: float) -> list[dict]:
+    """Page backwards from ``end_ms`` (300 bars/request) down to ``floor_ms`` or ``max_bars``."""
+    rows: list[dict] = []
+    while len(rows) < max_bars and end_ms > floor_ms:
+        payload = _get({"instrument_name": instrument, "timeframe": timeframe,
+                        "count": 300, "end_ts": end_ms})
+        data = payload.get("result", {}).get("data", [])
+        if not data:
+            break
+        rows.extend(data)
+        oldest = min(int(d["t"]) for d in data)
+        if oldest >= end_ms:
+            break
+        end_ms = oldest - 1
+        time.sleep(pause)
+    return rows
+
+
 def fetch_candles(instrument: str = "BTC_USDT", timeframe: str = "5m", n_bars: int = 17280,
                   cache_dir: str = "data", pause: float = 0.15) -> pd.DataFrame:
-    """Page backwards from now (300 bars per request) until ``n_bars`` are collected.
+    """Return the latest ``n_bars`` candles, using a CSV cache under ``cache_dir``.
 
-    Results are cached as CSV; re-running only fetches bars newer than the cache.
+    Fetches whatever the cache lacks: newer bars (cache end -> now) and, if the
+    cache holds fewer than ``n_bars``, older bars (before the cache start).
     Needs outbound access to api.crypto.com.
     """
     step = _BAR_SECONDS[timeframe]
@@ -54,23 +74,16 @@ def fetch_candles(instrument: str = "BTC_USDT", timeframe: str = "5m", n_bars: i
     path = os.path.join(cache_dir, f"{instrument}_{timeframe}.csv")
     cached = pd.read_csv(path, index_col="time", parse_dates=True) if os.path.exists(path) else None
 
+    now_ms = int(time.time() * 1000)
     rows: list[dict] = []
-    end_ms = int(time.time() * 1000)
-    floor_ms = int(cached.index[-1].timestamp() * 1000) if cached is not None else 0
-    have = 0
-    while have < n_bars and end_ms > floor_ms:
-        payload = _get({"instrument_name": instrument, "timeframe": timeframe,
-                        "count": 300, "end_ts": end_ms})
-        data = payload.get("result", {}).get("data", [])
-        if not data:
-            break
-        rows.extend(data)
-        have += len(data)
-        oldest = min(int(d["t"]) for d in data)
-        if oldest >= end_ms:
-            break
-        end_ms = oldest - 1
-        time.sleep(pause)
+    if cached is None:
+        rows += _page(instrument, timeframe, now_ms, 0, n_bars, pause)
+    else:
+        newest = int(cached.index[-1].timestamp() * 1000)
+        oldest = int(cached.index[0].timestamp() * 1000)
+        rows += _page(instrument, timeframe, now_ms, newest, 10 ** 9, pause)
+        if len(cached) < n_bars:
+            rows += _page(instrument, timeframe, oldest - 1, 0, n_bars - len(cached), pause)
 
     frames = [f for f in (cached, candles_to_frame(rows) if rows else None) if f is not None]
     if not frames:

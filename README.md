@@ -21,9 +21,20 @@ Pure `numpy` + `pandas`, no other dependencies. Most of it is *validation*; only
 
 ```bash
 python demo.py                    # every tool on synthetic data
-python -m pytest                  # 30 tests
+python -m pytest                  # tests
 python scripts/calibrate.py 40    # measure the validator's own error rates
 ```
+
+## Results on real data (BTC_USDT 5-minute, Crypto.com, 2026-06-21 to 2026-12-18, 180 days)
+
+`python scripts/run_btc.py` and `python scripts/run_regime.py` (costs assumed 10 bps per unit turnover).
+
+- BTC fell 30% over the window. A constant short had Sharpe +1.2; a constant long, -1.2. Any trend strategy must beat that.
+- **SMA trend-following** (long-only and long/short): fails every check. Gains in the 60-day sample came from short exposure, not skill.
+- **Volatility-regime gate on trend** (always / high-vol only / low-vol only; 24 configs): **0 of 24 configs positive after costs**;
+  deflated Sharpe 0.000, market-neutral alpha p = 0.74. Verdict FAIL. Low-vol-only is worst (-7.3 mean Sharpe).
+- Volatility *clustering* is real and very strong (Ljung-Box on r^2, p ~ 0) but it predicts risk, not direction, so it does not
+  by itself create a directional edge. It is better suited to position sizing (volatility targeting) than to gating signals.
 
 ## Honest limitations
 

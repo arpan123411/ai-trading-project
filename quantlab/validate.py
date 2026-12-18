@@ -10,7 +10,7 @@ import pandas as pd
 from .bootstrap import bootstrap_ci
 from .hypothesis import mean_return_ttest
 from .kelly import kelly_from_returns
-from .metrics import max_drawdown, sharpe_ratio, sortino_ratio
+from .metrics import alpha_beta, max_drawdown, sharpe_ratio, sortino_ratio
 from .monte_carlo import monte_carlo_equity
 from .multiple_testing import bonferroni, deflated_sharpe_ratio, effective_trials
 from .walk_forward import all_param_returns, out_of_sample_validation, walk_forward_optimize
@@ -60,11 +60,15 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
     mc = monte_carlo_equity(best_ret, mode="shuffle", seed=seed)
     kelly = kelly_from_returns(traded if len(traded) > 10 else best_ret, fraction=0.5)
 
+    ab = alpha_beta(best_ret, prices.pct_change(), periods=periods)
+    alpha_p = mean_return_ttest(ab["alpha_returns"])["p_value"]
+
     checks = {
         "deflated_sharpe_ratio > 0.95": dsr["significant_95"],
         "bootstrap 95% CI lower bound > 0": ci["low"] > 0,
         "out-of-sample Sharpe > 0": oos["out_of_sample"] > 0,
         "walk-forward Sharpe > 0": sharpe(wf.oos_returns) > 0,
+        "market-neutral alpha t-test p < 0.05": alpha_p < 0.05,
     }
     verdict = "PASS" if all(checks.values()) else "FAIL"
     return {
@@ -80,6 +84,8 @@ def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: fl
         "walk_forward": {"oos_sharpe": sharpe(wf.oos_returns), "mean_in_sample_sharpe": wf.mean_in_sample_sharpe,
                          "n_windows": len(wf.windows)},
         "monte_carlo": mc,
+        "exposure": {"beta": ab["beta"], "alpha_sharpe": ab["alpha_sharpe"], "alpha_p": alpha_p,
+                     "r_squared": ab["r_squared"]},
         "n_effective_trials": n_eff,
         "half_kelly_in_sample": kelly["applied"],
         "checks": checks,
@@ -101,6 +107,7 @@ def format_report(rep: dict) -> str:
         f"bootstrap Sharpe 95% CI  : [{rep['bootstrap_sharpe_ci']['low']:.2f}, {rep['bootstrap_sharpe_ci']['high']:.2f}]",
         f"out-of-sample Sharpe     : {rep['out_of_sample']['out_of_sample']:.2f}  (in-sample {rep['out_of_sample']['in_sample']:.2f})",
         f"walk-forward Sharpe      : {rep['walk_forward']['oos_sharpe']:.2f}  over {rep['walk_forward']['n_windows']} windows",
+        f"market exposure (beta)  : {rep['exposure']['beta']:+.3f}   alpha Sharpe {rep['exposure']['alpha_sharpe']:.2f}, alpha p {rep['exposure']['alpha_p']:.3f}",
         f"MC worst-5% drawdown     : {rep['monte_carlo']['max_drawdown']['p5_worst']:.1%}",
         f"effective trials         : {rep['n_effective_trials']:.1f} of {rep['n_configs_tried']} (correlated configs)",
         f"half-Kelly (in-sample)   : {rep['half_kelly_in_sample']:.2f}x -> recommended {rep['recommended_half_kelly']:.2f}x",

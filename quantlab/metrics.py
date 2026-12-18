@@ -53,3 +53,22 @@ def annualised_return(returns, periods: int = 252) -> float:
         return 0.0
     growth = np.prod(1.0 + r)
     return float(growth ** (periods / r.size) - 1.0) if growth > 0 else -1.0
+
+
+def alpha_beta(strategy_returns, asset_returns, periods: int = 252) -> dict:
+    """Regress strategy returns on the asset's: separates market exposure from skill.
+
+    ``beta`` is the average directional exposure. ``alpha_returns`` = strategy
+    minus beta * asset; its Sharpe/t-stat is what the strategy earns *beyond*
+    simply being long or short the market. A strategy whose whole edge is
+    "short in a bear market" has beta < 0 and alpha near zero.
+    """
+    s = np.asarray(strategy_returns, dtype=float)
+    a = np.asarray(asset_returns, dtype=float)
+    ok = ~(np.isnan(s) | np.isnan(a))
+    s, a = s[ok], a[ok]
+    var = a.var(ddof=1)
+    beta = float(np.cov(s, a, ddof=1)[0, 1] / var) if var > 0 else 0.0
+    alpha_ret = s - beta * a
+    return {"beta": beta, "alpha_returns": alpha_ret, "alpha_sharpe": sharpe_ratio(alpha_ret, periods=periods),
+            "r_squared": float(np.corrcoef(s, a)[0, 1] ** 2) if s.std() > 0 and a.std() > 0 else 0.0}
