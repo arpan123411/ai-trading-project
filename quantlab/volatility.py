@@ -35,7 +35,12 @@ def volatility_clustering_test(returns, lags: int = 10) -> dict:
 
 
 def ewma_volatility(returns, lam: float = 0.94) -> np.ndarray:
-    """RiskMetrics EWMA volatility (per-period)."""
+    """RiskMetrics EWMA volatility (per-period).
+
+    NOTE: the first ~30 values are seeded from the variance of the first 30
+    returns, which is slight look-ahead. For trading signals use
+    ``strategies.vol_target_positions`` (strictly causal) instead.
+    """
     r = np.asarray(returns, dtype=float)
     r = np.nan_to_num(r)
     var0 = np.var(r[: min(30, r.size)]) or np.var(r) or 1e-12

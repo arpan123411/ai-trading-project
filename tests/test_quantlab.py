@@ -257,6 +257,42 @@ def test_regime_filtered_trend_is_causal_and_gates():
     assert (hi != 0).sum() < (base != 0).sum()
 
 
+def test_vol_target_weights_scale_inversely_with_vol_and_respect_cap():
+    from quantlab.strategies import vol_target_positions
+    rng = np.random.default_rng(40)
+    calm = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.005, 800)))
+    wild = pd.Series(100 * np.cumprod(1 + rng.normal(0, 0.03, 800)))
+    wc = vol_target_positions(calm, target_vol=0.5, halflife=30, cap=3.0).iloc[-1]
+    ww = vol_target_positions(wild, target_vol=0.5, halflife=30, cap=3.0).iloc[-1]
+    assert wc > ww > 0
+    assert vol_target_positions(calm, 0.5, 30, cap=1.0).max() <= 1.0
+    # realised vol of the targeted return stream is closer to target than the raw asset
+    tgt = backtest(wild, vol_target_positions(wild, 0.5, 30, cap=1.0))
+    assert tgt.iloc[100:].std() * np.sqrt(365) < wild.pct_change().iloc[100:].std() * np.sqrt(365)
+
+
+def test_vol_target_is_causal_and_rebalances():
+    from quantlab.strategies import vol_target_positions
+    p = random_walk_prices(900, seed=41)
+    full = vol_target_positions(p, 0.5, 20, 1.0, periods=252)
+    trunc = vol_target_positions(p.iloc[:600], 0.5, 20, 1.0, periods=252)
+    pd.testing.assert_series_equal(full.iloc[:600], trunc)
+    # target low enough that the cap never binds, so weights genuinely move every bar
+    daily = vol_target_positions(p, 0.05, 20, 1.0, periods=252)
+    weekly = vol_target_positions(p, 0.05, 20, 1.0, periods=252, rebalance_every=5)
+    assert weekly.diff().ne(0).sum() < daily.diff().ne(0).sum() / 3
+
+
+def test_paired_sharpe_difference():
+    from quantlab.bootstrap import paired_sharpe_difference
+    rng = np.random.default_rng(42)
+    m = rng.normal(0.0002, 0.01, 3000)
+    same = paired_sharpe_difference(m, m, n_boot=300, seed=0)
+    assert same["difference"] == 0 and not same["significant"]
+    better = m + 0.0015                                   # strictly better, same noise
+    assert paired_sharpe_difference(better, m, n_boot=300, seed=0)["significant"]
+
+
 # --- end to end --------------------------------------------------------------------------
 def test_validator_fails_noise():
     rep = validate_strategy(random_walk_prices(2500, seed=15), sma_crossover,

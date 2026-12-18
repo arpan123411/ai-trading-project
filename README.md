@@ -36,6 +36,10 @@ python scripts/calibrate.py 40    # measure the validator's own error rates
 - **BTC/ETH pairs trading** (`python scripts/run_pairs.py`, 18 configs): **FAIL, and not because of costs.** The pair is not
   cointegrated over the 180 days (Engle-Granger ADF -1.24 vs -3.34 needed) and the hedge ratio drifts between 0.63 and 1.96
   month to month. Gross Sharpe at 0 bps is already -1.84. Correlated returns (0.87) are not the same as cointegrated prices.
+- **Volatility targeting** (`python scripts/run_voltarget.py`; BTC daily 2020-09 to 2026-12, 6.2 years, 10 bps costs): it works as
+  **risk control, not as an edge**. Primary variant (30-day half-life, no leverage) cut volatility 57% -> 47% and max drawdown
+  -77% -> -68%, but Sharpe was 0.51 vs 0.54 for buy-and-hold. Paired Sharpe difference -0.03, 95% CI [-0.19, +0.13]: not
+  distinguishable from zero for any of 4 variants, on daily or 5-minute data. Leverage (cap 2) made it worse.
 - Volatility *clustering* is real and very strong (Ljung-Box on r^2, p ~ 0) but it predicts risk, not direction, so it does not
   by itself create a directional edge. It is better suited to position sizing (volatility targeting) than to gating signals.
 

@@ -44,3 +44,32 @@ def bootstrap_ci(returns, stat: Callable = sharpe_ratio, n_boot: int = 2000,
         "confidence": confidence,
         "prob_stat_le_0": float(np.mean(dist <= 0)),
     }
+
+
+def paired_sharpe_difference(strategy, benchmark, periods: int = 252, n_boot: int = 2000,
+                             block_size: int = 1, confidence: float = 0.95,
+                             seed: int | None = None) -> dict:
+    """Is the strategy's Sharpe really different from the benchmark's?
+
+    Resamples the SAME bars for both series (paired), so the shared market
+    noise cancels. Returns the difference Sharpe(strategy) - Sharpe(benchmark)
+    with a block-bootstrap interval. If the interval contains 0, the apparent
+    improvement is indistinguishable from luck.
+    """
+    a = np.asarray(strategy, dtype=float)
+    b = np.asarray(benchmark, dtype=float)
+    if a.shape != b.shape:
+        raise ValueError("series must have equal length")
+    ok = ~(np.isnan(a) | np.isnan(b))
+    a, b = a[ok], b[ok]
+    n = a.size
+    bs = max(1, min(int(block_size), n))
+    rng = np.random.default_rng(seed)
+    n_blocks = -(-n // bs)
+    starts = rng.integers(0, n, size=(n_boot, n_blocks))
+    idx = (starts[:, :, None] + np.arange(bs)).reshape(n_boot, -1)[:, :n] % n
+    diffs = np.array([sharpe_ratio(a[i], periods=periods) - sharpe_ratio(b[i], periods=periods) for i in idx])
+    lo, hi = np.percentile(diffs, [100 * (1 - confidence) / 2, 100 * (1 + confidence) / 2])
+    point = sharpe_ratio(a, periods=periods) - sharpe_ratio(b, periods=periods)
+    return {"difference": float(point), "low": float(lo), "high": float(hi),
+            "prob_better": float(np.mean(diffs > 0)), "significant": bool(lo > 0 or hi < 0)}
