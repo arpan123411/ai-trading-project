@@ -1,0 +1,106 @@
+"""One-call strategy validation that combines every check, with an honest verdict."""
+from __future__ import annotations
+
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+
+from .bootstrap import bootstrap_ci
+from .hypothesis import mean_return_ttest
+from .kelly import kelly_from_returns
+from .metrics import max_drawdown, sharpe_ratio, sortino_ratio
+from .monte_carlo import monte_carlo_equity
+from .multiple_testing import bonferroni, deflated_sharpe_ratio, effective_trials
+from .walk_forward import all_param_returns, out_of_sample_validation, walk_forward_optimize
+
+
+def validate_strategy(prices, strategy: Callable, param_grid: dict, cost_bps: float = 2.0,
+                      train: int = 750, test: int = 125, seed: int | None = 0,
+                      trial_count: str = "raw") -> dict:
+    """Search ``param_grid``, then try hard to disprove the best result.
+
+    The headline in-sample Sharpe is what a naive backtest would show. Every
+    other number is a correction. The verdict passes only if the edge survives
+    all of: multiple-testing deflation, bootstrap CI, out-of-sample hold-out
+    and walk-forward.
+
+    ``trial_count``: "raw" counts every config as an independent trial (strict;
+    measured 2% false positives on pure noise, see scripts/calibrate.py).
+    "effective" shrinks the count for correlated configs (more power, but ~8%
+    false positives, above the nominal 5%).
+    """
+    if trial_count not in ("raw", "effective"):
+        raise ValueError("trial_count must be 'raw' or 'effective'")
+    prices = pd.Series(prices, dtype=float)
+    combos, rets = all_param_returns(prices, strategy, param_grid, cost_bps)
+    sharpes = np.array([sharpe_ratio(r) for r in rets])
+    best = int(np.argmax(sharpes))
+    best_ret = rets[best]
+    traded = best_ret[best_ret != 0]
+
+    per_period = np.array([r.mean() / r.std(ddof=1) if r.std(ddof=1) > 0 else 0.0 for r in rets])
+    live = np.array([r.std(ddof=1) > 0 for r in rets])  # drop always-flat configs
+    n_eff = effective_trials(np.array([r.to_numpy() for r in rets])[live])
+    n_for_dsr = int(live.sum()) if trial_count == "raw" else max(2, int(round(n_eff)))
+    dsr = deflated_sharpe_ratio(best_ret, per_period[live], n_trials=n_for_dsr)
+
+    pvals = np.array([mean_return_ttest(r)["p_value"] for r in rets])
+    best_p = float(pvals[best])
+    bonf_p = float(bonferroni(pvals[live])["adjusted"][np.flatnonzero(live).tolist().index(best)]) \
+        if live[best] else 1.0
+
+    ci = bootstrap_ci(best_ret, block_size=10, n_boot=1000, seed=seed)
+    oos = out_of_sample_validation(prices, strategy, param_grid, cost_bps=cost_bps)
+    wf = walk_forward_optimize(prices, strategy, param_grid, train, test, cost_bps=cost_bps)
+    mc = monte_carlo_equity(best_ret, mode="shuffle", seed=seed)
+    kelly = kelly_from_returns(traded if len(traded) > 10 else best_ret, fraction=0.5)
+
+    checks = {
+        "deflated_sharpe_ratio > 0.95": dsr["significant_95"],
+        "bootstrap 95% CI lower bound > 0": ci["low"] > 0,
+        "out-of-sample Sharpe > 0": oos["out_of_sample"] > 0,
+        "walk-forward Sharpe > 0": wf.oos_sharpe > 0,
+    }
+    verdict = "PASS" if all(checks.values()) else "FAIL"
+    return {
+        "best_params": combos[best],
+        "n_configs_tried": len(combos),
+        "naive_in_sample": {"sharpe": float(sharpes[best]), "sortino": sortino_ratio(best_ret),
+                            "max_drawdown": max_drawdown(best_ret)},
+        "t_test_p": best_p,
+        "bonferroni_p": bonf_p,
+        "deflated_sharpe": dsr,
+        "bootstrap_sharpe_ci": ci,
+        "out_of_sample": oos,
+        "walk_forward": {"oos_sharpe": wf.oos_sharpe, "mean_in_sample_sharpe": wf.mean_in_sample_sharpe,
+                         "n_windows": len(wf.windows)},
+        "monte_carlo": mc,
+        "n_effective_trials": n_eff,
+        "half_kelly_in_sample": kelly["applied"],
+        "checks": checks,
+        "verdict": verdict,
+        # No validated edge -> no bet. Kelly on an in-sample winner is optimistic.
+        "recommended_half_kelly": kelly["applied"] if verdict == "PASS" else 0.0,
+    }
+
+
+def format_report(rep: dict) -> str:
+    n = rep["naive_in_sample"]
+    lines = [
+        f"configs tried            : {rep['n_configs_tried']}",
+        f"best params              : {rep['best_params']}",
+        f"naive in-sample Sharpe   : {n['sharpe']:.2f}   (Sortino {n['sortino']:.2f}, maxDD {n['max_drawdown']:.1%})",
+        f"t-test p / Bonferroni p  : {rep['t_test_p']:.4f} / {rep['bonferroni_p']:.4f}",
+        f"deflated Sharpe (DSR)    : {rep['deflated_sharpe']['dsr']:.3f}",
+        f"bootstrap Sharpe 95% CI  : [{rep['bootstrap_sharpe_ci']['low']:.2f}, {rep['bootstrap_sharpe_ci']['high']:.2f}]",
+        f"out-of-sample Sharpe     : {rep['out_of_sample']['out_of_sample']:.2f}  (in-sample {rep['out_of_sample']['in_sample']:.2f})",
+        f"walk-forward Sharpe      : {rep['walk_forward']['oos_sharpe']:.2f}  over {rep['walk_forward']['n_windows']} windows",
+        f"MC worst-5% drawdown     : {rep['monte_carlo']['max_drawdown']['p5_worst']:.1%}",
+        f"effective trials         : {rep['n_effective_trials']:.1f} of {rep['n_configs_tried']} (correlated configs)",
+        f"half-Kelly (in-sample)   : {rep['half_kelly_in_sample']:.2f}x -> recommended {rep['recommended_half_kelly']:.2f}x",
+        "checks:",
+    ]
+    lines += [f"  [{'x' if ok else ' '}] {name}" for name, ok in rep["checks"].items()]
+    lines.append(f"VERDICT: {rep['verdict']}")
+    return "\n".join(lines)

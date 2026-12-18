@@ -1,0 +1,16 @@
+[project]
+name = "quantlab"
+version = "0.1.0"
+description = "Tools for testing whether a trading strategy is real or just lucky"
+requires-python = ">=3.10"
+dependencies = ["numpy", "pandas"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools]
+packages = ["quantlab"]

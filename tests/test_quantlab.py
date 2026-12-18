@@ -1,0 +1,240 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from quantlab import (backtest, benjamini_hochberg, bonferroni, bootstrap_ci, deflated_sharpe_ratio,
+                      detect_regimes, engle_granger, ewma_volatility, expected_max_sharpe,
+                      fit_garch11, holm, kelly_binary, kelly_from_returns, max_drawdown,
+                      mean_return_ttest, monte_carlo_equity, out_of_sample_validation,
+                      pairs_backtest, position_permutation_test, sharpe_ratio, simulate_gbm,
+                      sma_crossover, sortino_ratio, validate_strategy, volatility_clustering_test,
+                      walk_forward_optimize)
+from quantlab.data import cointegrated_pair, garch_returns, random_walk_prices, trending_prices
+from quantlab.multiple_testing import effective_trials
+from quantlab.regimes import causal_vol_regime
+from quantlab.walk_forward import walk_forward_splits
+
+GRID = {"fast": [5, 10, 20], "slow": [50, 100]}
+
+
+# --- metrics -----------------------------------------------------------------
+def test_sharpe_known_value():
+    r = np.array([0.01, -0.01, 0.01, -0.01, 0.02])
+    expected = r.mean() / r.std(ddof=1) * np.sqrt(252)
+    assert sharpe_ratio(r) == pytest.approx(expected)
+
+
+def test_sortino_ignores_upside():
+    base = np.array([0.01, -0.02, 0.01, -0.01])
+    bigger_upside = np.array([0.05, -0.02, 0.05, -0.01])
+    assert sortino_ratio(bigger_upside) > sortino_ratio(base)
+
+
+def test_max_drawdown():
+    assert max_drawdown([0.1, -0.5, 0.2]) == pytest.approx(-0.5)
+    assert max_drawdown([0.01, 0.02]) == 0.0
+
+
+# --- backtest has no look-ahead -----------------------------------------------
+def test_backtest_lags_positions():
+    prices = pd.Series([100.0, 110.0, 99.0])
+    pos = pd.Series([1.0, 1.0, 1.0])
+    r = backtest(prices, pos)
+    assert r.iloc[0] == 0.0                 # nothing held before the first signal
+    assert r.iloc[1] == pytest.approx(0.1)  # bar-0 position earns bar-1 return (not bar 0's)
+    assert r.iloc[2] == pytest.approx(99 / 110 - 1)
+
+
+def test_sma_is_causal():
+    p = random_walk_prices(600, seed=1)
+    full = sma_crossover(p, 10, 50)
+    trunc = sma_crossover(p.iloc[:400], 10, 50)
+    pd.testing.assert_series_equal(full.iloc[:400], trunc)
+
+
+# --- kelly ---------------------------------------------------------------------
+def test_kelly_binary():
+    assert kelly_binary(0.6, 1.0) == pytest.approx(0.2)
+    assert kelly_binary(0.4, 1.0) < 0
+
+
+def test_kelly_from_returns_matches_coin_flip():
+    r = np.array([1.0, -1.0] * 600 + [1.0] * 120 * 2)[:1200]  # placeholder, replaced below
+    r = np.array([0.1] * 60 + [-0.1] * 40)
+    k = kelly_from_returns(r, max_leverage=20)
+    assert k["full_kelly"] == pytest.approx(kelly_binary(0.6, 1.0) / 0.1, rel=0.02)
+
+
+def test_kelly_zero_when_no_edge():
+    assert kelly_from_returns(np.array([0.1, -0.1] * 50))["full_kelly"] == 0.0
+
+
+# --- monte carlo / bootstrap -----------------------------------------------------
+def test_gbm_shape_and_start():
+    p = simulate_gbm(100, n_steps=50, n_paths=20, seed=0)
+    assert p.shape == (20, 51) and np.all(p[:, 0] == 100) and np.all(p > 0)
+
+
+def test_mc_shuffle_keeps_final_return():
+    r = np.random.default_rng(0).normal(0.001, 0.01, 300)
+    out = monte_carlo_equity(r, mode="shuffle", n_sims=300, seed=1)
+    assert out["final_return"]["p5"] == pytest.approx(out["final_return"]["p95"])
+    assert out["max_drawdown"]["p5_worst"] <= out["max_drawdown"]["median"]
+
+
+def test_bootstrap_ci_contains_point_and_is_ordered():
+    r = np.random.default_rng(2).normal(0.0008, 0.01, 1000)
+    ci = bootstrap_ci(r, n_boot=500, block_size=5, seed=3)
+    assert ci["low"] < ci["point"] < ci["high"]
+
+
+# --- hypothesis ------------------------------------------------------------------
+def test_ttest_detects_edge_and_not_noise():
+    rng = np.random.default_rng(4)
+    assert mean_return_ttest(rng.normal(0.003, 0.01, 1000))["p_value"] < 0.01
+    assert mean_return_ttest(rng.normal(0.0, 0.01, 1000))["p_value"] > 0.01
+
+
+def test_permutation_test_separates_trend_from_noise():
+    def med_p(make):
+        ps = []
+        for seed in range(1, 7):
+            p = make(seed)
+            pos = sma_crossover(p, 10, 50)
+            ps.append(position_permutation_test(p.pct_change().fillna(0), pos, n_perm=300, seed=0)["p_value"])
+        return float(np.median(ps))
+    assert med_p(lambda s: trending_prices(2500, persistence=0.995, seed=s)) < 0.05
+    assert med_p(lambda s: random_walk_prices(2500, seed=s)) > 0.15
+
+
+# --- walk-forward / OOS ------------------------------------------------------------
+def test_walk_forward_splits_do_not_overlap_test():
+    splits = list(walk_forward_splits(1000, 400, 100))
+    assert len(splits) == 6
+    for (tr, te), (_, te2) in zip(splits, splits[1:]):
+        assert tr.stop == te.start and te.stop == te2.start
+
+
+def test_walk_forward_runs():
+    p = trending_prices(1500, seed=6)
+    res = walk_forward_optimize(p, sma_crossover, GRID, train=500, test=100)
+    assert len(res.windows) == 10 and len(res.oos_returns) == 1000
+
+
+def test_oos_validation_structure():
+    p = trending_prices(1500, seed=6)
+    out = out_of_sample_validation(p, sma_crossover, GRID)
+    assert set(out) >= {"params", "in_sample", "out_of_sample", "degradation"}
+
+
+# --- regimes / volatility ----------------------------------------------------------
+def test_detect_regimes_separates_vol():
+    rng = np.random.default_rng(7)
+    r = np.concatenate([rng.normal(0, 0.005, 800), rng.normal(0, 0.03, 200)])
+    out = detect_regimes(r, k=2)
+    s = out["summary"]
+    assert s.loc[1, "vol"] > 3 * s.loc[0, "vol"]
+    assert out["labels"].iloc[:800].mean() < 0.2 and out["labels"].iloc[800:].mean() > 0.8
+
+
+def test_hmm_beats_mixture_on_persistent_regimes():
+    rng = np.random.default_rng(7)
+    r = np.concatenate([rng.normal(0, 0.005, 800), rng.normal(0, 0.03, 200)])
+    truth = np.r_[np.zeros(800), np.ones(200)]
+    acc = lambda m: np.mean(detect_regimes(r, 2, method=m)["labels"].to_numpy() == truth)  # noqa: E731
+    assert acc("hmm") > 0.95
+    assert acc("hmm") > acc("mixture")
+    out = detect_regimes(r, 2)
+    assert out["expected_duration_bars"][1] > 20
+
+
+def test_causal_regime_has_no_lookahead():
+    r = pd.Series(garch_returns(800, seed=8))
+    full = causal_vol_regime(r)
+    trunc = causal_vol_regime(r.iloc[:500])
+    pd.testing.assert_series_equal(full.iloc[:500], trunc)
+
+
+def test_clustering_test_on_garch_vs_iid():
+    g = garch_returns(3000, alpha=0.12, beta=0.85, seed=9)
+    iid = np.random.default_rng(9).normal(0, 0.01, 3000)
+    assert volatility_clustering_test(g)["clustering_detected"]
+    assert not volatility_clustering_test(iid)["clustering_detected"]
+
+
+def test_garch_recovers_parameters():
+    r = garch_returns(6000, alpha=0.08, beta=0.90, seed=10)
+    fit = fit_garch11(r)
+    assert fit["converged"]
+    assert fit["alpha"] == pytest.approx(0.08, abs=0.04)
+    assert fit["persistence"] == pytest.approx(0.98, abs=0.03)
+
+
+def test_ewma_vol_length():
+    assert len(ewma_volatility(garch_returns(500, seed=1))) == 500
+
+
+# --- stat arb --------------------------------------------------------------------
+def test_engle_granger_accepts_pair_and_rejects_random_walks():
+    y, x = cointegrated_pair(1500, seed=11)
+    ok = engle_granger(np.log(y), np.log(x))
+    assert ok["cointegrated_5pct"] and ok["beta"] == pytest.approx(1.2, abs=0.1)
+    rng = np.random.default_rng(12)
+    a, b = np.cumsum(rng.normal(size=1500)), np.cumsum(rng.normal(size=1500))
+    assert not engle_granger(a, b)["cointegrated_5pct"]
+
+
+def test_pairs_backtest_profits_on_cointegrated_pair():
+    y, x = cointegrated_pair(2000, seed=13)
+    r = pairs_backtest(y, x, cost_bps=0)
+    assert sharpe_ratio(r) > 0.5
+
+
+# --- multiple testing ---------------------------------------------------------------
+def test_corrections_ordering():
+    p = np.array([0.001, 0.01, 0.03, 0.04, 0.5])
+    b, h, bh = bonferroni(p), holm(p), benjamini_hochberg(p)
+    assert np.all(b["adjusted"] >= h["adjusted"] - 1e-12)
+    assert np.all(h["adjusted"] >= bh["adjusted"] - 1e-12)
+    assert b["adjusted"][0] == pytest.approx(0.005)
+
+
+def test_expected_max_sharpe_grows_with_trials():
+    assert expected_max_sharpe(1000, 0.0004) > expected_max_sharpe(10, 0.0004) > 0
+
+
+def test_best_of_many_random_strategies_is_not_significant():
+    """The core multiple-testing demo: pick the best of 200 coin-flip strategies."""
+    rng = np.random.default_rng(14)
+    rets = rng.normal(0, 0.01, (200, 750))
+    sr = rets.mean(1) / rets.std(1, ddof=1)
+    best = int(np.argmax(sr))
+    naive_p = mean_return_ttest(rets[best])["p_value"]
+    assert naive_p < 0.05                                     # looks 'significant' naively
+    assert not deflated_sharpe_ratio(rets[best], sr)["significant_95"]   # deflation exposes it
+    assert not bonferroni(np.array([mean_return_ttest(r)["p_value"] for r in rets]))["reject"].any()
+
+
+def test_effective_trials_bounds():
+    rng = np.random.default_rng(20)
+    base = rng.normal(size=500)
+    same = np.array([base * (1 + 0.001 * i) for i in range(10)])
+    indep = rng.normal(size=(10, 500))
+    assert effective_trials(same) == pytest.approx(1.0, abs=0.05)
+    assert 7 < effective_trials(indep) <= 10
+
+
+def test_stats_helpers_match_known_values():
+    from quantlab._stats import chi2_sf, norm_ppf, t_sf
+    assert chi2_sf(18.307, 10) == pytest.approx(0.05, abs=1e-4)
+    assert t_sf(2.228, 10) == pytest.approx(0.025, abs=1e-4)
+    assert t_sf(-2.228, 10) == pytest.approx(0.975, abs=1e-4)
+    assert norm_ppf(0.975) == pytest.approx(1.95996, abs=1e-4)
+
+
+# --- end to end --------------------------------------------------------------------------
+def test_validator_fails_noise():
+    rep = validate_strategy(random_walk_prices(2500, seed=15), sma_crossover,
+                            {"fast": [5, 10, 20, 30], "slow": [50, 100, 150, 200]})
+    assert rep["verdict"] == "FAIL"
+    assert rep["recommended_half_kelly"] == 0.0   # no validated edge -> no bet
