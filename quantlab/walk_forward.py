@@ -55,21 +55,19 @@ def all_param_returns(prices, strategy: Callable, param_grid: dict, cost_bps: fl
     return combos, rets
 
 
-def walk_forward_optimize(prices, strategy: Callable, param_grid: dict, train: int, test: int,
-                          step: int | None = None, metric: Callable = sharpe_ratio,
-                          cost_bps: float = 0.0) -> WalkForwardResult:
-    """Pick the best parameters on each train window, trade them on the next test window."""
-    prices = pd.Series(prices, dtype=float)
-    combos, rets = all_param_returns(prices, strategy, param_grid, cost_bps)
+def walk_forward_from_returns(combos: list[dict], rets: list[pd.Series], train: int, test: int,
+                              step: int | None = None, metric: Callable = sharpe_ratio) -> WalkForwardResult:
+    """Walk-forward selection over precomputed per-config return series (all same index)."""
+    index = rets[0].index
     pieces, windows = [], []
-    for tr, te in walk_forward_splits(len(prices), train, test, step):
+    for tr, te in walk_forward_splits(len(index), train, test, step):
         scores = np.array([metric(r.iloc[tr]) for r in rets])
         best = int(np.argmax(scores))
         oos = rets[best].iloc[te]
         pieces.append(oos)
         windows.append({
-            "train_end": prices.index[tr.stop - 1],
-            "test_end": prices.index[te.stop - 1],
+            "train_end": index[tr.stop - 1],
+            "test_end": index[te.stop - 1],
             "params": combos[best],
             "in_sample_score": float(scores[best]),
             "oos_score": float(metric(oos)),
@@ -79,16 +77,18 @@ def walk_forward_optimize(prices, strategy: Callable, param_grid: dict, train: i
     return WalkForwardResult(pd.concat(pieces), windows)
 
 
-def out_of_sample_validation(prices, strategy: Callable, param_grid: dict, split: float = 0.7,
-                             metric: Callable = sharpe_ratio, cost_bps: float = 0.0) -> dict:
-    """Choose parameters on the first ``split`` of the data, score once on the rest.
-
-    ``degradation`` = 1 - OOS/IS. Near 0: the edge held up. Near or above 1:
-    the in-sample result was overfitting.
-    """
-    prices = pd.Series(prices, dtype=float)
+def walk_forward_optimize(prices, strategy: Callable, param_grid: dict, train: int, test: int,
+                          step: int | None = None, metric: Callable = sharpe_ratio,
+                          cost_bps: float = 0.0) -> WalkForwardResult:
+    """Pick the best parameters on each train window, trade them on the next test window."""
     combos, rets = all_param_returns(prices, strategy, param_grid, cost_bps)
-    cut = int(len(prices) * split)
+    return walk_forward_from_returns(combos, rets, train, test, step, metric)
+
+
+def oos_from_returns(combos: list[dict], rets: list[pd.Series], split: float = 0.7,
+                     metric: Callable = sharpe_ratio) -> dict:
+    """Choose on the first ``split`` of precomputed return series, score once on the rest."""
+    cut = int(len(rets[0]) * split)
     scores = np.array([metric(r.iloc[:cut]) for r in rets])
     best = int(np.argmax(scores))
     is_score = float(scores[best])
@@ -96,3 +96,14 @@ def out_of_sample_validation(prices, strategy: Callable, param_grid: dict, split
     degradation = 1.0 - oos_score / is_score if is_score > 0 else float("nan")
     return {"params": combos[best], "in_sample": is_score, "out_of_sample": oos_score,
             "degradation": float(degradation), "split_index": cut}
+
+
+def out_of_sample_validation(prices, strategy: Callable, param_grid: dict, split: float = 0.7,
+                             metric: Callable = sharpe_ratio, cost_bps: float = 0.0) -> dict:
+    """Choose parameters on the first ``split`` of the data, score once on the rest.
+
+    ``degradation`` = 1 - OOS/IS. Near 0: the edge held up. Near or above 1:
+    the in-sample result was overfitting.
+    """
+    combos, rets = all_param_returns(prices, strategy, param_grid, cost_bps)
+    return oos_from_returns(combos, rets, split, metric)
