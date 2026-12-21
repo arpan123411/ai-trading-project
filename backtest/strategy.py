@@ -120,133 +120,145 @@ def charges(buy_value, sell_value, n_orders):
     return brokerage + stt + exch + sebi + stamp + gst
 
 
-# ---------------------------------------------------------------- per-symbol scan
+# ---------------------------------------------------------------- setup logic (shared by backtest + live scanner)
+class DayCtx:
+    """Arrays for one symbol, plus confirmed-pivot flags for one session [s, e)."""
+
+    def __init__(self, df, s, e, cfg, mkt_tone=None, sec_tone=None):
+        self.df, self.s, self.e = df, s, e
+        sl = slice(s, e)
+        self.h, self.l = df["high"].values[sl], df["low"].values[sl]
+        self.c = df["close"].values[sl]
+        self.vwap, self.ef, self.es = (df[x].values[sl] for x in ("vwap", "ema_f", "ema_s"))
+        self.atr, self.rvol = df["atr"].values[sl], df["rvol"].values[sl]
+        self.prevc = df["prev_close"].values[sl]
+        self.tod = df["tod"].values[sl]
+        idx = df.index[sl]
+        self.mt = mkt_tone.reindex(idx).values if mkt_tone is not None else np.full(e - s, np.nan)
+        self.st = sec_tone.reindex(idx).values if sec_tone is not None else np.full(e - s, np.nan)
+        n, pl, pr, h, l = e - s, cfg.pivot_left, cfg.pivot_right, self.h, self.l
+        self.ph, self.pl = np.zeros(n, bool), np.zeros(n, bool)
+        for p in range(pl, n - pr):
+            if h[p] > h[p - pl:p].max() and h[p] >= h[p + 1:p + 1 + pr].max():
+                self.ph[p] = True
+            if l[p] < l[p - pl:p].min() and l[p] <= l[p + 1:p + 1 + pr].min():
+                self.pl[p] = True
+
+
+def setup_at(ctx, k, side, cfg):
+    """Evaluate the close of local bar k. Returns (level, trigger) or a str reason it fails."""
+    c, vwap, ef, es = ctx.c[k], ctx.vwap[k], ctx.ef[k], ctx.es[k]
+    if not (ctx.rvol[k] >= cfg.rvol_min):
+        return "rvol"
+    if side == LONG and not (c > vwap and c > ef > es):
+        return "trend"
+    if side == SHORT and not (c < vwap and c < ef < es):
+        return "trend"
+    if cfg.use_nifty_filter and ctx.mt[k] != side:
+        return "nifty"
+    if cfg.use_sector_filter and not np.isnan(ctx.st[k]) and ctx.st[k] != side:
+        return "sector"
+    if abs(c - vwap) / vwap * 100 > cfg.max_vwap_dist_pct:
+        return "extended"
+    if ctx.atr[k] > 0 and abs(c - es) / ctx.atr[k] > cfg.max_ema_dist_atr:
+        return "extended"
+    h, l, pr = ctx.h, ctx.l, cfg.pivot_right
+    levels = []
+    for p in range(k - pr, max(0, k - cfg.swing_lookback_bars) - 1, -1):  # most recent confirmed pivot
+        if side == LONG and ctx.ph[p] and h[p + 1:k + 1].max() < h[p]:
+            levels.append(h[p]); break
+        if side == SHORT and ctx.pl[p] and l[p + 1:k + 1].min() > l[p]:
+            levels.append(l[p]); break
+    if k + 1 >= cfg.shelf_bars:
+        sh, sl_ = h[k + 1 - cfg.shelf_bars:k + 1].max(), l[k + 1 - cfg.shelf_bars:k + 1].min()
+        if (sh - sl_) / c * 100 <= cfg.shelf_max_range_pct:
+            levels.append(sh if side == LONG else sl_)
+    levels = [x for x in levels if (x > c if side == LONG else x < c)]
+    if not levels:
+        return "no_level"
+    level = min(levels) if side == LONG else max(levels)
+    if abs(level - c) / c * 100 > cfg.max_level_dist_pct:
+        return "level_far"
+    tick = cfg.tick
+    trigger = (_floor_tick(level, tick) + tick) if side == LONG else (_ceil_tick(level, tick) - tick)
+    return level, round(trigger, 2)
+
+
+def circuit_ok(ctx, k, side, price, cfg):
+    pc = ctx.prevc[k]
+    if pc > 0 and not np.isnan(pc):
+        return (price / pc - 1) * 100 * side < cfg.circuit_band_pct - cfg.circuit_buffer_pct
+    return True
+
+
+def choose_stop(ctx, k, side, entry, entry_tod, cfg):
+    """Nearest of VWAP / nearest clean confirmed swing with risk inside the band, else None."""
+    h, l, tick = ctx.h, ctx.l, cfg.tick
+    cands = [ctx.vwap[k]]
+    for p in range(k - cfg.pivot_right, -1, -1):
+        if side == LONG and ctx.pl[p] and l[p + 1:k + 1].min() > l[p] and l[p] < entry:
+            cands.append(l[p]); break
+        if side == SHORT and ctx.ph[p] and h[p + 1:k + 1].max() < h[p] and h[p] > entry:
+            cands.append(h[p]); break
+    stops = []
+    for x in cands:
+        sl = (_floor_tick(x, tick) - tick) if side == LONG else (_ceil_tick(x, tick) + tick)
+        if (entry - sl) * side > 0:
+            stops.append(round(sl, 2))
+    stops.sort(key=lambda x: abs(entry - x))
+    max_r = cfg.max_risk_pct_late if entry_tod >= cfg.tight_risk_after else cfg.max_risk_pct
+    for x in stops:
+        rp = abs(entry - x) / entry * 100
+        if rp >= cfg.min_risk_pct:
+            return x if rp <= max_r else None
+    return None
+
+
+def day_bounds(df):
+    dates = df["date"].values
+    starts = np.flatnonzero(np.r_[True, dates[1:] != dates[:-1]])
+    return zip(starts, np.r_[starts[1:], len(df)])
+
+
+# ---------------------------------------------------------------- per-symbol backtest scan
 def scan_symbol(sym, df, mkt_tone, sec_tone, cfg):
     """Return a list of candidate trades (dicts) for one symbol.
 
     Every bar that qualifies and triggers produces a candidate; the portfolio
     layer then applies one-trade-per-stock-per-day / leverage / daily limits.
     """
-    H, L, O, C = (df[c].values for c in ("high", "low", "open", "close"))
-    vwap, ef, es, atr = (df[c].values for c in ("vwap", "ema_f", "ema_s", "atr"))
-    rvol, prevc = df["rvol"].values, df["prev_close"].values
-    dates = df["date"].values
-    tods = df["tod"].values
+    H, L, O = (df[c].values for c in ("high", "low", "open"))
     ts = df.index
-    mt = mkt_tone.reindex(ts).values if mkt_tone is not None else np.full(len(df), np.nan)
-    st = sec_tone.reindex(ts).values if sec_tone is not None else np.full(len(df), np.nan)
-    tick, lb, pl, pr = cfg.tick, cfg.swing_lookback_bars, cfg.pivot_left, cfg.pivot_right
-
     out = []
-    day_starts = np.flatnonzero(np.r_[True, dates[1:] != dates[:-1]])
-    day_ends = np.r_[day_starts[1:], len(df)]
-    for s, e in zip(day_starts, day_ends):
-        h, l = H[s:e], L[s:e]
-        n = e - s
-        # pivot flags (index local to the day), usable only from local index p+pr
-        ph = np.zeros(n, bool)
-        pl_ = np.zeros(n, bool)
-        for p in range(pl, n - pr):
-            if h[p] > h[p - pl:p].max() and h[p] >= h[p + 1:p + 1 + pr].max():
-                ph[p] = True
-            if l[p] < l[p - pl:p].min() and l[p] <= l[p + 1:p + 1 + pr].min():
-                pl_[p] = True
-
-        for k in range(n - 1):
-            t = s + k
-            j = t + 1  # entry bar
-            if tods[t] < cfg.first_signal_time or tods[j] >= cfg.entry_cutoff:
+    for s, e in day_bounds(df):
+        ctx = DayCtx(df, s, e, cfg, mkt_tone, sec_tone)
+        for k in range(e - s - 1):
+            t, j = s + k, s + k + 1  # signal bar, entry bar
+            if ctx.tod[k] < cfg.first_signal_time or ctx.tod[k + 1] >= cfg.entry_cutoff:
                 continue
-            if not (rvol[t] >= cfg.rvol_min):
-                continue
-            c = C[t]
             for side in (LONG, SHORT):
-                # ---- trend filter
+                res = setup_at(ctx, k, side, cfg)
+                if isinstance(res, str):
+                    continue
+                level, trigger = res
+                # did bar j trade strictly beyond the level?
                 if side == LONG:
-                    if not (c > vwap[t] and c > ef[t] > es[t]):
-                        continue
-                else:
-                    if not (c < vwap[t] and c < ef[t] < es[t]):
-                        continue
-                if cfg.use_nifty_filter and mt[t] != side:
-                    continue
-                if cfg.use_sector_filter and not np.isnan(st[t]) and st[t] != side:
-                    continue
-                # ---- not extended
-                if abs(c - vwap[t]) / vwap[t] * 100 > cfg.max_vwap_dist_pct:
-                    continue
-                if atr[t] > 0 and abs(c - es[t]) / atr[t] > cfg.max_ema_dist_atr:
-                    continue
-
-                # ---- entry level: nearest unbroken swing / consolidation shelf
-                levels = []
-                lo_k = max(0, k - lb)
-                for p in range(k - pr, lo_k - 1, -1):  # most recent confirmed pivot first
-                    if side == LONG and ph[p] and h[p + 1:k + 1].max() < h[p]:
-                        levels.append(h[p]); break
-                    if side == SHORT and pl_[p] and l[p + 1:k + 1].min() > l[p]:
-                        levels.append(l[p]); break
-                if k + 1 >= cfg.shelf_bars:
-                    sh, sl_ = h[k + 1 - cfg.shelf_bars:k + 1].max(), l[k + 1 - cfg.shelf_bars:k + 1].min()
-                    if (sh - sl_) / c * 100 <= cfg.shelf_max_range_pct:
-                        levels.append(sh if side == LONG else sl_)
-                levels = [x for x in levels if (x > c if side == LONG else x < c)]
-                if not levels:
-                    continue
-                level = min(levels) if side == LONG else max(levels)
-                if abs(level - c) / c * 100 > cfg.max_level_dist_pct:
-                    continue
-                trigger = (_floor_tick(level, tick) + tick) if side == LONG else (_ceil_tick(level, tick) - tick)
-                trigger = round(trigger, 2)
-
-                # ---- did bar j trade strictly beyond the level?
-                if side == LONG:
-                    if H[j] < trigger:
-                        continue
-                    if O[j] > trigger * (1 + cfg.max_gap_through_pct / 100):
+                    if H[j] < trigger or O[j] > trigger * (1 + cfg.max_gap_through_pct / 100):
                         continue
                     fill = max(trigger, O[j]) * (1 + cfg.slippage_pct / 100)
                 else:
-                    if L[j] > trigger:
-                        continue
-                    if O[j] < trigger * (1 - cfg.max_gap_through_pct / 100):
+                    if L[j] > trigger or O[j] < trigger * (1 - cfg.max_gap_through_pct / 100):
                         continue
                     fill = min(trigger, O[j]) * (1 - cfg.slippage_pct / 100)
-
-                # ---- circuit proximity
-                if prevc[t] > 0 and not np.isnan(prevc[t]):
-                    move = (fill / prevc[t] - 1) * 100 * side
-                    if move >= cfg.circuit_band_pct - cfg.circuit_buffer_pct:
-                        continue
-
-                # ---- stop: VWAP or nearest clean confirmed swing, risk within band
-                cands = [vwap[t]]
-                for p in range(k - pr, -1, -1):
-                    if side == LONG and pl_[p] and l[p + 1:k + 1].min() > l[p] and l[p] < fill:
-                        cands.append(l[p]); break
-                    if side == SHORT and ph[p] and h[p + 1:k + 1].max() < h[p] and h[p] > fill:
-                        cands.append(h[p]); break
-                stops = []
-                for x in cands:
-                    sl = (_floor_tick(x, tick) - tick) if side == LONG else (_ceil_tick(x, tick) + tick)
-                    if (fill - sl) * side > 0:
-                        stops.append(round(sl, 2))
-                stops.sort(key=lambda x: abs(fill - x))  # nearest first
-                max_r = cfg.max_risk_pct_late if tods[j] >= cfg.tight_risk_after else cfg.max_risk_pct
-                sl = None
-                for x in stops:
-                    rp = abs(fill - x) / fill * 100
-                    if rp >= cfg.min_risk_pct:
-                        if rp <= max_r:
-                            sl = x
-                        break
+                if not circuit_ok(ctx, k, side, fill, cfg):
+                    continue
+                sl = choose_stop(ctx, k, side, fill, ctx.tod[k + 1], cfg)
                 if sl is None:
                     continue
-
                 trade = simulate(sym, df, j, e, side, fill, sl, cfg)
                 if trade is None:
                     continue
-                trade.update(signal_time=ts[t], level=level, trigger=trigger, rvol=float(rvol[t]))
+                trade.update(signal_time=ts[t], level=level, trigger=trigger, rvol=float(ctx.rvol[k]))
                 out.append(trade)
     return out
 
