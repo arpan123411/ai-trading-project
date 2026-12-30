@@ -10,6 +10,7 @@ All functions accept plain Python sequences or numpy arrays of prices/returns
 from __future__ import annotations
 
 import math
+from statistics import NormalDist
 from typing import Sequence
 
 import numpy as np
@@ -81,6 +82,63 @@ def sharpe_ratio(
     if sd == 0:
         return 0.0
     return float(np.mean(excess) / sd * math.sqrt(periods_per_year))
+
+
+def sortino_ratio(
+    returns: ArrayLike,
+    risk_free_rate: float = 0.0,
+    periods_per_year: int = TRADING_DAYS,
+) -> float:
+    """Annualised Sortino = mean(excess) / downside deviation * sqrt(N).
+
+    Like Sharpe, but only returns below the risk-free rate count as risk.
+    Downside deviation = sqrt(mean(min(excess, 0)^2)) over all periods.
+    Returns inf when there are no losing periods and the mean is positive.
+    """
+    r = _as_array(returns, "returns", 2)
+    rf_per_period = (1.0 + risk_free_rate) ** (1.0 / periods_per_year) - 1.0
+    excess = r - rf_per_period
+    downside = math.sqrt(np.mean(np.minimum(excess, 0.0) ** 2))
+    mean = float(np.mean(excess))
+    if downside == 0:
+        return float("inf") if mean > 0 else 0.0
+    return mean / downside * math.sqrt(periods_per_year)
+
+
+# --------------------------------------------------------------------------- #
+# Value at Risk
+# --------------------------------------------------------------------------- #
+def value_at_risk(
+    returns: ArrayLike, confidence: float = 0.95, method: str = "historical"
+) -> float:
+    """One-period VaR as a positive loss fraction (0.03 = "lose at most 3%").
+
+    With 95% confidence, losses should not exceed this on 95% of periods.
+    method: "historical" (empirical quantile) or "parametric" (normal fit).
+    Multiply by position value for a currency amount; for a horizon of h
+    periods, the parametric VaR scales roughly by sqrt(h).
+    """
+    if not 0.5 < confidence < 1.0:
+        raise ValueError("confidence must be between 0.5 and 1")
+    r = _as_array(returns, "returns", 2)
+    if method == "historical":
+        q = float(np.quantile(r, 1.0 - confidence))
+    elif method == "parametric":
+        z = NormalDist().inv_cdf(1.0 - confidence)
+        q = float(np.mean(r) + z * np.std(r, ddof=1))
+    else:
+        raise ValueError("method must be 'historical' or 'parametric'")
+    return max(0.0, -q)
+
+
+def conditional_var(returns: ArrayLike, confidence: float = 0.95) -> float:
+    """CVaR / Expected Shortfall: average loss on the periods worse than VaR."""
+    if not 0.5 < confidence < 1.0:
+        raise ValueError("confidence must be between 0.5 and 1")
+    r = _as_array(returns, "returns", 2)
+    cutoff = np.quantile(r, 1.0 - confidence)
+    tail = r[r <= cutoff]
+    return max(0.0, -float(tail.mean()))
 
 
 # --------------------------------------------------------------------------- #
@@ -279,6 +337,9 @@ def performance_summary(
         "cagr": cagr,
         "volatility": volatility(r, periods_per_year),
         "sharpe": sharpe_ratio(r, risk_free_rate, periods_per_year),
+        "sortino": sortino_ratio(r, risk_free_rate, periods_per_year),
+        "var_95": value_at_risk(r, 0.95),
+        "cvar_95": conditional_var(r, 0.95),
         "max_drawdown": mdd,
         "calmar": cagr / abs(mdd) if mdd < 0 else float("inf"),
     }
